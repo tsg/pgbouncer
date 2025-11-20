@@ -79,6 +79,9 @@ struct DNSContext *adns;
 struct HBA *parsed_hba;
 struct Ident *parsed_ident;
 
+/* Xata IP filtering */
+struct StatList xata_allowed_ranges;
+
 /*
  * configuration storage
  */
@@ -127,6 +130,7 @@ char *cf_auth_user;
 char *cf_auth_query;
 char *cf_auth_dbname;
 char *cf_track_extra_parameters;
+char *cf_xata_allowed_client_ips;
 
 int cf_max_client_conn;
 int cf_default_pool_size;
@@ -355,6 +359,7 @@ static const struct CfKey bouncer_params [] = {
 	CF_ABS("tcp_user_timeout", CF_INT, cf_tcp_user_timeout, 0, "0"),
 	CF_ABS("track_extra_parameters", CF_STR, cf_track_extra_parameters, CF_NO_RELOAD, "IntervalStyle"),
 	CF_ABS("transaction_timeout", CF_TIME_USEC, cf_transaction_timeout, 0, "0"),
+	CF_ABS("xata_allowed_client_ips", CF_STR, cf_xata_allowed_client_ips, 0, NULL),
 	CF_ABS("unix_socket_dir", CF_STR, cf_unix_socket_dir, CF_NO_RELOAD, DEFAULT_UNIX_SOCKET_DIR),
 #ifndef WIN32
 	CF_ABS("unix_socket_group", CF_STR, cf_unix_socket_group, CF_NO_RELOAD, ""),
@@ -455,6 +460,121 @@ static bool requires_auth_file(int auth_type)
 	return auth_type >= AUTH_TYPE_TRUST;
 }
 
+/* Parse CIDR address and mask from string like "192.168.1.0/24" or "127.0.0.1" */
+static bool parse_cidr_range(struct HBAAddress *haddress, const char *range_str)
+{
+	char *range_copy, *nmask_str, *addr_str;
+	bool ok = false;
+
+	range_copy = strdup(range_str);
+	if (!range_copy)
+		return false;
+
+	nmask_str = strchr(range_copy, '/');
+	if (nmask_str) {
+		*nmask_str++ = 0;
+		addr_str = range_copy;
+	} else {
+		addr_str = range_copy;
+		nmask_str = NULL;
+	}
+
+	/* Parse address */
+	if (inet_pton(AF_INET6, addr_str, haddress->addr)) {
+		haddress->family = AF_INET6;
+	} else if (inet_pton(AF_INET, addr_str, haddress->addr)) {
+		haddress->family = AF_INET;
+	} else {
+		log_warning("xata_allowed_client_ips: failed to parse address: %s", addr_str);
+		goto done;
+	}
+
+	/* Parse mask if present, otherwise use full mask */
+	if (nmask_str) {
+		char *end = NULL;
+		unsigned long bits;
+		unsigned int i;
+		errno = 0;
+		bits = strtoul(nmask_str, &end, 10);
+		if (errno || *end) {
+			log_warning("xata_allowed_client_ips: invalid mask: %s", nmask_str);
+			goto done;
+		}
+		if (haddress->family == AF_INET && bits > 32) {
+			log_warning("xata_allowed_client_ips: IPv4 mask too large: %lu", bits);
+			goto done;
+		}
+		if (haddress->family == AF_INET6 && bits > 128) {
+			log_warning("xata_allowed_client_ips: IPv6 mask too large: %lu", bits);
+			goto done;
+		}
+		memset(haddress->mask, 0, sizeof(haddress->mask));
+		for (i = 0; i < bits/8; i++)
+			haddress->mask[i] = 255;
+		if (bits % 8)
+			haddress->mask[i] = 255 << (8 - (bits % 8));
+	} else {
+		/* No mask specified - use full mask (/32 for IPv4, /128 for IPv6) */
+		memset(haddress->mask, 0xff, sizeof(haddress->mask));
+	}
+
+	haddress->flags = 0;
+	ok = true;
+
+done:
+	free(range_copy);
+	return ok;
+}
+
+static bool add_xata_ip_range(void *arg, const char *range_str)
+{
+	struct XataIPRange *range;
+
+	range = calloc(1, sizeof(*range));
+	if (!range) {
+		log_error("xata_allowed_client_ips: out of memory");
+		return false;
+	}
+
+	if (!parse_cidr_range(&range->address, range_str)) {
+		free(range);
+		return false;
+	}
+
+	statlist_append(&xata_allowed_ranges, &range->node);
+	return true;
+}
+
+static void parse_xata_allowed_ips(void)
+{
+	struct List *el, *tmp;
+	struct XataIPRange *range;
+	static bool initialized = false;
+
+	/* Initialize statlist on first call */
+	if (!initialized) {
+		statlist_init(&xata_allowed_ranges, "xata_allowed_ranges");
+		initialized = true;
+	}
+
+	/* Free existing ranges */
+	statlist_for_each_safe(el, &xata_allowed_ranges, tmp) {
+		range = container_of(el, struct XataIPRange, node);
+		statlist_remove(&xata_allowed_ranges, &range->node);
+		free(range);
+	}
+
+	/* If config not set or empty, allow everything (no filtering) */
+	if (!cf_xata_allowed_client_ips || !*cf_xata_allowed_client_ips) {
+		return;
+	}
+
+	/* Parse comma-separated list of CIDR ranges */
+	if (!parse_word_list(cf_xata_allowed_client_ips, add_xata_ip_range, NULL)) {
+		log_warning("xata_allowed_client_ips: failed to parse IP ranges: %s", cf_xata_allowed_client_ips);
+	}
+}
+
 /* config loading, tries to be tolerant to errors */
 bool load_config(void)
 {
@@ -512,6 +632,9 @@ bool load_config(void)
 		hba_free(parsed_hba);
 		parsed_hba = NULL;
 	}
+
+	/* Parse xata_allowed_client_ips */
+	parse_xata_allowed_ips();
 
 	/* kill dbs */
 	config_postprocess();
@@ -976,6 +1099,9 @@ static void cleanup(void)
 	tls_deinit();
 	varcache_deinit();
 	pktbuf_cleanup();
+
+	/* Free xata IP ranges */
+	parse_xata_allowed_ips();  /* This frees existing ranges */
 
 	reset_logging();
 

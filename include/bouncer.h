@@ -188,6 +188,13 @@ extern int cf_sbuf_len;
 #include "takeover.h"
 #include "janitor.h"
 #include "hba.h"
+
+/* Xata IP filtering structure */
+struct XataIPRange {
+	struct List node;
+	struct HBAAddress address;
+};
+extern struct StatList xata_allowed_ranges;
 #include "ldapauth.h"
 #include "messages.h"
 #include "pam.h"
@@ -855,6 +862,7 @@ extern char *cf_auth_user;
 extern char *cf_auth_hba_file;
 extern char *cf_auth_dbname;
 extern char *cf_auth_ldap_options;
+extern char *cf_xata_allowed_client_ips;
 
 extern char *cf_pidfile;
 

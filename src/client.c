@@ -980,6 +980,92 @@ static bool set_replication(PgSocket *client, const char *replicationString)
 	return true;
 }
 
+/* Match IPv4 address against CIDR range */
+static bool match_inet4_cidr(const struct HBAAddress *haddress, PgAddr *addr)
+{
+	const uint32_t *src, *base, *mask;
+	if (pga_family(addr) != AF_INET)
+		return false;
+	src = (uint32_t *)&addr->sin.sin_addr.s_addr;
+	base = (uint32_t *)haddress->addr;
+	mask = (uint32_t *)haddress->mask;
+	return (src[0] & mask[0]) == base[0];
+}
+
+/* Match IPv6 address against CIDR range */
+static bool match_inet6_cidr(const struct HBAAddress *haddress, PgAddr *addr)
+{
+	const uint32_t *src, *base, *mask;
+	if (pga_family(addr) != AF_INET6)
+		return false;
+	src = (uint32_t *)addr->sin6.sin6_addr.s6_addr;
+	base = (uint32_t *)haddress->addr;
+	mask = (uint32_t *)haddress->mask;
+	return (src[0] & mask[0]) == base[0] && (src[1] & mask[1]) == base[1] &&
+	       (src[2] & mask[2]) == base[2] && (src[3] & mask[3]) == base[3];
+}
+
+/* Check if client IP matches a CIDR range */
+static bool match_cidr_range(const struct HBAAddress *haddress, PgAddr *addr)
+{
+	if (haddress->flags & ADDRESS_ALL)
+		return true;
+	switch (haddress->family) {
+	case AF_INET:
+		return match_inet4_cidr(haddress, addr);
+	case AF_INET6:
+		return match_inet6_cidr(haddress, addr);
+	default:
+		return false;
+	}
+}
+
+/*
+ * Check if client IP is allowed when xata.client_ip parameter is present.
+ * Uses xata_allowed_client_ips config to check against CIDR ranges.
+ * If config is not set, allows everything (no filtering).
+ */
+static bool check_xata_client_ip_allowed(PgSocket *client)
+{
+	extern struct StatList xata_allowed_ranges;
+	struct List *el;
+	struct XataIPRange *range;
+	char client_ip[PGADDR_BUF];
+	const char *ip_str;
+
+	/* If no ranges configured, allow everything */
+	if (statlist_empty(&xata_allowed_ranges)) {
+		return true;
+	}
+
+	if (pga_is_unix(&client->remote_addr)) {
+		/* Unix socket connections are always allowed */
+		return true;
+	}
+
+	/* Check against all configured CIDR ranges */
+	statlist_for_each(el, &xata_allowed_ranges) {
+		range = container_of(el, struct XataIPRange, node);
+		if (match_cidr_range(&range->address, &client->remote_addr)) {
+			if (cf_verbose > 0) {
+				ip_str = pga_ntop(&client->remote_addr, client_ip, sizeof(client_ip));
+				if (ip_str) {
+					slog_debug(client, "xata.client_ip: client IP %s matches allowed range", ip_str);
+				}
+			}
+			return true;
+		}
+	}
+
+	ip_str = pga_ntop(&client->remote_addr, client_ip, sizeof(client_ip));
+	if (!ip_str) {
+		slog_warning(client, "xata.client_ip: failed to get client IP address");
+	} else {
+		slog_warning(client, "xata.client_ip: client IP %s is not in any allowed range", ip_str);
+	}
+	return false;
+}
+
 static bool decide_startup_pool(PgSocket *client, PktHdr *pkt)
 {
 	const char *username = NULL, *dbname = NULL;
@@ -1035,6 +1121,18 @@ static bool decide_startup_pool(PgSocket *client, PktHdr *pkt)
 			appname_found = true;
 		} else if (strcmp(key, "replication") == 0) {
 			/* do nothing, already checked in the previous loop */
+		} else if (strcasecmp(key, "xata.client_ip") == 0) {
+			/* Check if client IP is allowed */
+			if (!check_xata_client_ip_allowed(client)) {
+				char client_ip[PGADDR_BUF];
+				const char *ip_str = pga_ntop(&client->remote_addr, client_ip, sizeof(client_ip));
+				if (!ip_str)
+					ip_str = "(unknown)";
+				slog_warning(client, "xata.client_ip: connection rejected from IP %s", ip_str);
+				disconnect_client(client, true, "xata.client_ip: client IP address not allowed");
+				return false;
+			}
+			slog_debug(client, "got var: %s=%s", key, val);
 		} else if (strncmp("_pq_.", key, 5) == 0) {
 			slog_debug(client, "ignoring protocol extension parameter: %s=%s", key, val);
 			unsupported_protocol_extensions_count++;
